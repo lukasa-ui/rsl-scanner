@@ -365,13 +365,47 @@ def portfolio_schreiben(daten):
     return True
 
 
+# Stammdaten für die Börsenspielliste in listen/meine_liste.txt.
+# Die Anzeige dieser Titel funktioniert auch ohne Yahoo-Stammdaten.
+SEKTOREN_BOERSENSPIEL = {
+    ticker: sektor
+    for sektor, ticker_liste in {
+        "Basiskonsum": "CVSA HEN3.DE",
+        "Finanzen": "HASI HNR1.DE SREN.SW",
+        "Gesundheit": "BIM.PA COLO-B.CO CTEC.L FME.DE MDT SHL.DE SN.L SOON.SW",
+        "Grundstoffe": "NDA.DE BILL.ST LNZ.VI MNDI.L",
+        "Immobilien": "FABG.ST GFC.PA",
+        "Industrie": "BFSA.DE CNR.TO CSX FGP.L GEBN.SW 6370.T LIGHT.AS NDX1.DE ROCK-B.CO UNP 4902.T 7752.T XRX",
+        "Kommunikation": "PSON.L",
+        "Technologie": "DSY.PA FSLR GEN INTC STMPA.PA",
+        "Versorger": "CWT EDPR.LS ORA ORSTED.CO PNN.L SCATC.OL SLR.MC SVT.L UU.L",
+        "Zyklischer Konsum": "TILE MLKN",
+        "ETF": "D6RS.DE D6RR.DE D6RT.DE D6RQ.DE D6RP.DE ELFB.DE",
+    }.items()
+    for ticker in ticker_liste.split()
+}
+
+
 @st.cache_data(ttl=24 * 3600, show_spinner=False)
-def sektor_von_yahoo(ticker: str) -> str:
-    """24h-Cache: eine .info-Abfrage pro Ticker, kein Lookup für alle 500 Werte."""
+def yahoo_sektor_abrufen(ticker: str) -> str:
+    import yfinance as yf
+
+    info = yf.Ticker(ticker).info or {}
+    original = info.get("sector")
+    if original:
+        return k.SEKTOREN.get(original, original)
+    quote_type = info.get("quoteType")
+    if quote_type in ("ETF", "MUTUALFUND"):
+        return "ETF" if quote_type == "ETF" else "Fonds"
+    # Streamlit speichert nur erfolgreiche Rückgaben im Cache.
+    raise LookupError(f"Yahoo liefert keinen Sektor für {ticker}.")
+
+
+def sektor_ermitteln(ticker: str) -> str:
+    if ticker in SEKTOREN_BOERSENSPIEL:
+        return SEKTOREN_BOERSENSPIEL[ticker]
     try:
-        import yfinance as yf
-        original = (yf.Ticker(ticker).info or {}).get("sector")
-        return k.SEKTOREN.get(original, original) if original else "Unbekannt"
+        return yahoo_sektor_abrufen(ticker)
     except Exception:
         return "Unbekannt"
 
@@ -466,8 +500,6 @@ with tab_scan:
                             for ticker in df["Ticker"] if ticker in kurse.columns
                         }
                         df["Trendqualität"] = df["Ticker"].map(trendwerte)
-                        # Yahoo-Metadaten werden getrennt und in kleinen Paketen geladen.
-                        df["Sektor"] = "Unbekannt"
                     fehlend += [t for t in namen if t not in kurse.columns]
                     fehlend += [f"{x} (ISIN bei Yahoo nicht gefunden)" for x in isin_fehlend]
                     st.session_state["ergebnis"] = {
@@ -476,12 +508,12 @@ with tab_scan:
                         "herkunft": herkunft, "fehler_quellen": fehler_quellen,
                         "zeit": dt.datetime.now().strftime("%d.%m.%Y, %H:%M Uhr"),
                     }
-                    # Erste sichtbare Werte gleich ausstatten; größere Indizes in Portionen nachladen.
-                    st.session_state["scan_sektoren"] = {}
-                    if not df.empty:
-                        with st.spinner("Lade Sektoren der ersten fünf Aktien …"):
-                            for ticker in df["Ticker"].head(5):
-                                st.session_state["scan_sektoren"][ticker] = sektor_von_yahoo(ticker)
+                    st.session_state["scan_yahoo_sektoren"] = {}
+                    erste_ticker = [t for t in df.get("Ticker", []) if t not in SEKTOREN_BOERSENSPIEL][:5]
+                    if erste_ticker:
+                        with st.spinner("Lade fehlende Sektoren …"):
+                            for ticker in erste_ticker:
+                                st.session_state["scan_yahoo_sektoren"][ticker] = sektor_ermitteln(ticker)
                     st.session_state["mobile_anzahl"] = 15
                     st.session_state.pop("rangliste", None)
                     st.session_state.pop("zuletzt_geoeffnet", None)
@@ -489,18 +521,21 @@ with tab_scan:
     erg = st.session_state.get("ergebnis")
     if erg is not None and not erg["df"].empty:
         df = erg["df"].copy()
-        # Maximal 20 neue Yahoo-.info-Anfragen je Klick, um große Indizes nicht auszubremsen.
-        bereits = st.session_state.setdefault("scan_sektoren", {})
-        fehlende_sektoren = [t for t in df["Ticker"] if t not in bereits]
-        if fehlende_sektoren:
-            st.caption(f"Sektoren: {len(bereits)} von {len(df)} Titeln geprüft. "
-                       "Yahoo-Sektoren können bei ETFs oder fehlenden Stammdaten unbekannt bleiben.")
-            if st.button("Weitere 20 Sektoren abrufen", key="sektoren_weiter"):
-                with st.spinner("Sektoren von Yahoo abrufen …"):
-                    for ticker in fehlende_sektoren[:20]:
-                        bereits[ticker] = sektor_von_yahoo(ticker)
-                st.rerun()
-        df["Sektor"] = df["Ticker"].map(bereits).fillna("Unbekannt")
+        yahoo_sektoren = st.session_state.setdefault("scan_yahoo_sektoren", {})
+        fehlende = [t for t in df["Ticker"] if t not in SEKTOREN_BOERSENSPIEL and t not in yahoo_sektoren]
+        erneut = [t for t, sektor in yahoo_sektoren.items() if sektor == "Unbekannt"]
+        abrufen = []
+        if fehlende and st.button("Weitere Sektoren abrufen", key="sektoren_weiter"):
+            abrufen = fehlende[:20]
+        if erneut and st.button("Fehlende Sektoren erneut abrufen", key="sektoren_retry"):
+            abrufen = erneut[:20]
+        if abrufen:
+            with st.spinner("Sektoren von Yahoo abrufen …"):
+                for ticker in abrufen:
+                    # Fehlversuche ans Ende setzen, damit auch Listen mit über 20 Fehlern weiterkommen.
+                    yahoo_sektoren.pop(ticker, None)
+                    yahoo_sektoren[ticker] = sektor_ermitteln(ticker)
+        df["Sektor"] = df["Ticker"].map(SEKTOREN_BOERSENSPIEL | yahoo_sektoren).fillna("Unbekannt")
         # Scanner und gespeichertes Depot getrennt, aber Signale anhand der aktuellen Liste.
         gespeichertes = portfolio_lesen()
         depot_ticker = {t: p.get("name", t) for t, p in gespeichertes["depot"].items()} if gespeichertes else {}
@@ -628,8 +663,8 @@ with tab_depot:
             sektor_updates = []
             erg_depot = st.session_state.get("ergebnis")
             for ticker, pos in depot.items():
-                if not pos.get("sektor"):
-                    gefundener_sektor = sektor_von_yahoo(ticker)
+                if pos.get("sektor") in (None, "", "Unbekannt"):
+                    gefundener_sektor = sektor_ermitteln(ticker)
                     if gefundener_sektor != "Unbekannt":
                         pos["sektor"] = gefundener_sektor
                         sektor_updates.append(ticker)
@@ -686,7 +721,7 @@ with tab_depot:
                 vorher = _rsl_am_vorherigen_handelstag(kursserie, periode) if not kursserie.empty else None
                 aenderung = _tagesveraenderung(kursserie)
                 seit_aufnahme = ext.rendite_seit_aufnahme(position, kursserie)
-                sektor = position.get("sektor") or sektor_von_yahoo(ticker)
+                sektor = position.get("sektor") or sektor_ermitteln(ticker)
                 referenz = position.get("referenz_rsl")
                 stop = ext.stop_status(position, aktuell)
                 if erg_depot is not None and ticker in erg_depot["df"]["Ticker"].values:
@@ -784,7 +819,7 @@ with tab_depot:
             st.markdown("### Sektorverteilung")
             sektoren = {}
             for ticker, pos in depot.items():
-                sector = pos.get("sektor") or sektor_von_yahoo(ticker)
+                sector = pos.get("sektor") or sektor_ermitteln(ticker)
                 sektoren.setdefault(sector, []).append(ticker)
             summe = len(depot)
             sektor_df = pd.DataFrame([
@@ -1069,7 +1104,7 @@ Die laufende Woche zählt mit dem aktuellsten Kurs. Kurse sind um Dividenden und
 - **Δ:** Plätze gewonnen (▲) oder verloren (▼) seit letzter Woche, »neu« = letzte Woche noch keine RSL
 - **vor 4 Wo.:** die RSL von vor vier Wochen – steigt oder sinkt die Stärke?
 - **R²:** Güte der geraden Trendlinie durch die logarithmierten Wochenschlusskurse. Ein Wert von `0,89` entspricht 89 % erklärter Streuung (keine Erfolgswahrscheinlichkeit). R² liegt zwischen 0 und 1, unabhängig von der Trendrichtung. Standardzeitraum: 26 Wochen, in den Einstellungen änderbar.
-- **Sektor:** Yahoo-Branche, soweit lieferbar, sonst »Unbekannt«. Bei großen Listen portionsweise abrufbar.
+- **Sektor:** Hinterlegte Klassifizierung für die Börsenspielliste. Weitere Sektoren lassen sich bei Yahoo portionsweise abrufen.
 - **Depot:** Warnung, wenn Rang außerhalb der eingestellten grünen Zone oder RSL unter 1 liegt.
 - **⚠️ hinter dem Namen:** seit über 10 Tagen kein neuer Kurs
 - Kurs, Durchschnitt und Datum stehen in der Excel-Datei unter »Mehr zu diesem Scan«.
