@@ -24,7 +24,12 @@ def portfolio_pruefen(daten):
         raise ValueError("Ungültiges Portfolio: 'depot' und 'watchlist' müssen Objekte sein.")
     if len(daten['depot']) > 2000 or len(daten['watchlist']) > 5000:
         raise ValueError('Das Portfolio überschreitet die zulässige Größe.')
-    for sammlung in ('depot', 'watchlist'):
+    sammlungen = ['depot', 'watchlist']
+    if 'depot2' in daten:
+        if not isinstance(daten['depot2'], dict) or len(daten['depot2']) > 2000:
+            raise ValueError('Das zweite Depot ist ungültig oder zu groß.')
+        sammlungen.append('depot2')
+    for sammlung in sammlungen:
         for ticker, pos in daten[sammlung].items():
             if not isinstance(ticker, str) or not 1 <= len(ticker) <= 50 or not isinstance(pos, dict):
                 raise ValueError('Portfolio enthält ungültige Ticker oder Positionen.')

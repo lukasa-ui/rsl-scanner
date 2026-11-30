@@ -8,6 +8,9 @@ Farben und Schrift: .streamlit/config.toml
 
 import datetime as dt
 import html
+import json
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pandas as pd
 import streamlit as st
@@ -186,7 +189,7 @@ def farbe(v, gut_ab=0.0):
 
 def zeige_tabelle(df: pd.DataFrame, grenze: float, schluessel: str):
     """Schlanke Rangliste: nur die Spalten, die man wirklich liest. Gibt die Zeilenauswahl zurück."""
-    spalten = ["Rang", "Δ Rang", "Ticker", "RSL", "R²", "RSL vor 4 Wo.", "Sektor", "Name"] + (["Depot"] if "Depot" in df else [])
+    spalten = ["Rang", "Δ Rang", "Ticker", "RSL", "R²", "RSL vor 4 Wo.", "Sektor", "Name"] + [name for name in ("Depot", "Depot 2") if name in df]
     tab = df.rename(columns={"Trendqualität": "R²"})[spalten + ["Rang %", "Veraltet"]].copy()
     tab["Name"] = [f"{n} ⚠️" if alt else n for n, alt in zip(tab["Name"], tab["Veraltet"])]
     top = tab["Rang %"] <= grenze
@@ -203,6 +206,9 @@ def zeige_tabelle(df: pd.DataFrame, grenze: float, schluessel: str):
     if "Depot" in tab:
         stil = stil.map(lambda v: f"font-weight:600;color:{GRUEN if 'Halten' in v else ROT}" if v else "",
                         subset=["Depot"])
+    if "Depot 2" in tab:
+        stil = stil.map(lambda v: "color:#7045AC;font-weight:600" if v == "Halten" else
+                        (f"color:{ROT};font-weight:600" if v else ""), subset=["Depot 2"])
     return st.dataframe(
         stil, hide_index=True, width="stretch", height=min(38 + 35 * len(tab), 640),
         on_select="rerun", selection_mode="single-row", key=schluessel,
@@ -386,6 +392,15 @@ SEKTOREN_BOERSENSPIEL = {
 }
 
 
+# US-Klassifizierung aus datasets/s-and-p-500-companies, data/constituents.csv.
+SEKTOREN_LOKAL = json.loads(Path(__file__).with_name("sektoren_us.json").read_text(encoding="utf-8"))
+SEKTOREN_LOKAL.update({
+    "SAN.PA": "Gesundheit", "AVIO.MI": "Industrie",
+    "MLP.DE": "Finanzen", "VH2.DE": "Industrie",
+})
+SEKTOREN_LOKAL.update(SEKTOREN_BOERSENSPIEL)
+
+
 @st.cache_data(ttl=24 * 3600, show_spinner=False)
 def yahoo_sektor_abrufen(ticker: str) -> str:
     import yfinance as yf
@@ -402,8 +417,8 @@ def yahoo_sektor_abrufen(ticker: str) -> str:
 
 
 def sektor_ermitteln(ticker: str) -> str:
-    if ticker in SEKTOREN_BOERSENSPIEL:
-        return SEKTOREN_BOERSENSPIEL[ticker]
+    if ticker in SEKTOREN_LOKAL:
+        return SEKTOREN_LOKAL[ticker]
     try:
         return yahoo_sektor_abrufen(ticker)
     except Exception:
@@ -417,30 +432,11 @@ def aktie_aufnehmen(zeile, ziel):
         return
     ticker = str(zeile["Ticker"])
     try:
-        if ziel == "depot":
-            kurs = zeile.get("Kurs")
-            import inspect
-            name = zeile.get("Name", ticker)
-            periode = int(st.session_state.get("ergebnis", {}).get("n", 26))
-            sektor = zeile.get("Sektor")
-            # Ältere Streamlit-Prozesse können noch die ursprüngliche Version
-            # der Erweiterung geladen haben. Auch dann kein TypeError und
-            # vor allem kein Überschreiben bestehender Depotpositionen.
-            if "aufnahme_kurs" in inspect.signature(ext.depot_hinzufuegen).parameters:
-                ext.depot_hinzufuegen(daten, ticker, name, zeile["RSL"],
-                                      aufnahme_kurs=kurs, sektor=sektor,
-                                      rsl_wochen=periode)
-            else:
-                if ticker in daten.get("depot", {}):
-                    raise ValueError("Diese Aktie ist bereits im Depot.")
-                ext.depot_hinzufuegen(daten, ticker, name, zeile["RSL"])
-                pos = daten["depot"][ticker]
-                pos["rsl_wochen"] = periode
-                pos["aufnahme_kurs"] = float(kurs) if pd.notna(kurs) and float(kurs) > 0 else None
-                pos["sektor"] = sektor if pd.notna(sektor) and sektor != "Unbekannt" else None
-                pos["stop_aktiv"] = True
-                pos["stop_schwelle"] = 0.75
-                pos["stop_ausgeloest"] = False
+        if ziel in ("depot", "depot2"):
+            sammlung = {"depot": daten[ziel], "watchlist": daten["watchlist"]}
+            ext.depot_hinzufuegen(sammlung, ticker, zeile.get("Name", ticker), zeile["RSL"],
+                                  aufnahme_kurs=zeile.get("Kurs"), sektor=zeile.get("Sektor"),
+                                  rsl_wochen=st.session_state["ergebnis"]["n"])
         else:
             ext.watchlist_hinzufuegen(daten, ticker, zeile.get("Name", ticker))
     except (TypeError, ValueError) as exc:
@@ -509,11 +505,6 @@ with tab_scan:
                         "zeit": dt.datetime.now().strftime("%d.%m.%Y, %H:%M Uhr"),
                     }
                     st.session_state["scan_yahoo_sektoren"] = {}
-                    erste_ticker = [t for t in df.get("Ticker", []) if t not in SEKTOREN_BOERSENSPIEL][:5]
-                    if erste_ticker:
-                        with st.spinner("Lade fehlende Sektoren …"):
-                            for ticker in erste_ticker:
-                                st.session_state["scan_yahoo_sektoren"][ticker] = sektor_ermitteln(ticker)
                     st.session_state["mobile_anzahl"] = 15
                     st.session_state.pop("rangliste", None)
                     st.session_state.pop("zuletzt_geoeffnet", None)
@@ -522,25 +513,40 @@ with tab_scan:
     if erg is not None and not erg["df"].empty:
         df = erg["df"].copy()
         yahoo_sektoren = st.session_state.setdefault("scan_yahoo_sektoren", {})
-        fehlende = [t for t in df["Ticker"] if t not in SEKTOREN_BOERSENSPIEL and t not in yahoo_sektoren]
+        fehlende = [t for t in df["Ticker"].unique() if t not in SEKTOREN_LOKAL and t not in yahoo_sektoren]
         erneut = [t for t, sektor in yahoo_sektoren.items() if sektor == "Unbekannt"]
-        abrufen = []
-        if fehlende and st.button("Weitere Sektoren abrufen", key="sektoren_weiter"):
-            abrufen = fehlende[:20]
         if erneut and st.button("Fehlende Sektoren erneut abrufen", key="sektoren_retry"):
-            abrufen = erneut[:20]
-        if abrufen:
-            with st.spinner("Sektoren von Yahoo abrufen …"):
-                for ticker in abrufen:
-                    # Fehlversuche ans Ende setzen, damit auch Listen mit über 20 Fehlern weiterkommen.
-                    yahoo_sektoren.pop(ticker, None)
-                    yahoo_sektoren[ticker] = sektor_ermitteln(ticker)
-        df["Sektor"] = df["Ticker"].map(SEKTOREN_BOERSENSPIEL | yahoo_sektoren).fillna("Unbekannt")
+            fehlende.extend(erneut)
+        if fehlende:
+            with st.spinner(f"Lade Sektoren für {len(fehlende)} Wertpapiere …"):
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    yahoo_sektoren.update(zip(fehlende, pool.map(sektor_ermitteln, fehlende)))
+        df["Sektor"] = df["Ticker"].map(yahoo_sektoren | SEKTOREN_LOKAL).fillna("Unbekannt")
         # Scanner und gespeichertes Depot getrennt, aber Signale anhand der aktuellen Liste.
         gespeichertes = portfolio_lesen()
-        depot_ticker = {t: p.get("name", t) for t, p in gespeichertes["depot"].items()} if gespeichertes else {}
-        
-        df = k.depot_markieren(df, depot_ticker, grenze)
+        zieldepot = "depot"
+        if gespeichertes is not None:
+            for schluessel, titel in (("depot", "Depot"), ("depot2", "Depot 2")):
+                if schluessel not in gespeichertes:
+                    continue
+                signale = []
+                for ticker, rang, wert in zip(df["Ticker"], df["Rang %"], df["RSL"]):
+                    pos = gespeichertes[schluessel].get(ticker)
+                    signal = ""
+                    if pos is not None:
+                        signal = k.depot_signal(rang, wert, grenze)
+                        stop_rsl = wert
+                        periode = int(pos.get("rsl_wochen", 26))
+                        if periode != erg["n"]:
+                            stop_rsl = k.rsl(k.wochenschluesse(erg["kurse"][ticker].dropna()), periode)
+                        if ext.stop_status(pos, stop_rsl) == "Ausgelöst":
+                            signal = "Verkaufen · Stop"
+                    signale.append(signal)
+                df[titel] = signale
+            if "depot2" in gespeichertes:
+                zieldepot = st.radio("Aktien hinzufügen zu", ["depot", "depot2"], horizontal=True,
+                                     format_func=lambda d: "🟢 Depot 1" if d == "depot" else "🟣 Depot 2")
+        zielname = "Depot 2" if zieldepot == "depot2" else "Depot 1"
         anzeige = df[df["RSL"] >= min_rsl] if min_rsl else df
         if top:
             anzeige = anzeige.head(int(top))
@@ -558,11 +564,11 @@ with tab_scan:
                     gewaehlte = anzeige.iloc[zeilen[0]]
                     ticker = gewaehlte["Ticker"]
                     st.markdown(f"**Ausgewählt: {html.escape(str(gewaehlte['Name']))} ({ticker})**")
-                    ist_depot = bool(gespeichertes and ticker in gespeichertes["depot"])
+                    ist_depot = bool(gespeichertes and ticker in gespeichertes[zieldepot])
                     ist_watchlist = bool(gespeichertes and ticker in gespeichertes["watchlist"])
                     a1, a2, a3 = st.columns([1, 1, 1])
-                    if a1.button("＋ Ins Depot", disabled=ist_depot, key="scan_auswahl_depot", width="stretch"):
-                        aktie_aufnehmen(gewaehlte, "depot")
+                    if a1.button(f"＋ In {zielname}", disabled=ist_depot, key="scan_auswahl_depot", width="stretch"):
+                        aktie_aufnehmen(gewaehlte, zieldepot)
                     if a2.button("＋ Watchlist", disabled=ist_depot or ist_watchlist,
                                  key="scan_auswahl_watch", width="stretch"):
                         aktie_aufnehmen(gewaehlte, "watchlist")
@@ -584,12 +590,15 @@ with tab_scan:
                                     f"`{ticker}` · {z.get('Sektor', 'Unbekannt')}")
                         st.markdown(f"RSL **{k.de_zahl(z['RSL'], 3)}** · R²-Trendqualität **{r2_text}** · "
                                     f"vor 4 Wo. **{k.de_zahl(z['RSL vor 4 Wo.'], 3) if pd.notna(z['RSL vor 4 Wo.']) else '–'}**")
-                        ist_depot = bool(gespeichertes and ticker in gespeichertes["depot"])
+                        for spalte, label in (("Depot", "🟢 Depot 1"), ("Depot 2", "🟣 Depot 2")):
+                            if z.get(spalte):
+                                st.write(f"{label} · {z[spalte]}")
+                        ist_depot = bool(gespeichertes and ticker in gespeichertes[zieldepot])
                         ist_watchlist = bool(gespeichertes and ticker in gespeichertes["watchlist"])
                         m1, m2 = st.columns(2)
-                        if m1.button("Im Depot ✓" if ist_depot else "＋ Ins Depot", disabled=ist_depot,
+                        if m1.button("Im Depot ✓" if ist_depot else f"＋ In {zielname}", disabled=ist_depot,
                                      key=f"mobile_dep_{idx}", width="stretch"):
-                            aktie_aufnehmen(z, "depot")
+                            aktie_aufnehmen(z, zieldepot)
                         if m2.button("Auf Watchlist ✓" if ist_watchlist else "＋ Watchlist",
                                      disabled=ist_depot or ist_watchlist, key=f"mobile_watch_{idx}", width="stretch"):
                             aktie_aufnehmen(z, "watchlist")
@@ -626,15 +635,25 @@ with tab_depot:
                "Referenzkurs, nicht zwangsläufig auf deinen Kaufpreis.")
     portfolio = portfolio_lesen()
     if portfolio is not None:
-        depot = portfolio["depot"]
+        aktiv = "depot"
+        if "depot2" in portfolio:
+            aktiv = st.radio("Depot anzeigen", ["depot", "depot2"], horizontal=True,
+                             format_func=lambda d: f"🟢 Depot 1 ({len(portfolio[d])})" if d == "depot"
+                             else f"🟣 Depot 2 ({len(portfolio[d])})", key="depot_auswahl")
+        elif st.button("＋ Zweites Depot erstellen"):
+            portfolio["depot2"] = {}
+            if portfolio_schreiben(portfolio):
+                st.session_state["depot_auswahl"] = "depot2"
+                st.rerun()
+        depot = portfolio[aktiv]
         watchlist = portfolio["watchlist"]
         with st.expander("Bisheriges Depot einmalig importieren", expanded=False):
             st.caption("Nur im eingeloggten Konto: die vorhandene portfolio.json hier als Datei hochladen. "
                        "Ein Import ist nur möglich, solange Depot und Watchlist dieses Kontos leer sind.")
             datei = st.file_uploader("Portfolio-JSON auswählen", type=["json"], key="import_portfolio")
             if datei is not None:
-                if depot or watchlist:
-                    st.warning("Import gesperrt: Dieses Konto hat bereits Depot- oder Watchlist-Einträge.")
+                if portfolio["depot"] or "depot2" in portfolio or watchlist:
+                    st.warning("Import gesperrt: Ein Import ist nur vor dem Anlegen von Positionen oder eines zweiten Depots möglich.")
                 else:
                     try:
                         importdaten = priv.import_aus_json(datei.getvalue())
@@ -646,7 +665,7 @@ with tab_depot:
                         if st.button("Diese Daten in mein privates Depot importieren", key="import_confirm"):
                             if portfolio_schreiben(importdaten):
                                 st.rerun()
-        st.markdown("### Depot")
+        st.markdown("### 🟣 Depot 2" if aktiv == "depot2" else "### 🟢 Depot 1")
         if not depot:
             st.info("Noch keine Positionen im Depot. Aktien lassen sich direkt aus der Rangliste übernehmen.")
         else:
@@ -763,26 +782,26 @@ with tab_depot:
                         st.info("Momentum-Stop momentan nicht prüfbar: Kursdaten fehlen.")
                     elif stop == "Aus":
                         st.caption("Momentum-Stop deaktiviert.")
-                    if st.toggle("Chart und Kennzahlen anzeigen", key=f"chart_{ticker}"):
+                    if st.toggle("Chart und Kennzahlen anzeigen", key=f"chart_{aktiv}_{ticker}"):
                         if not kursserie.empty:
                             zeige_details(ticker, position.get("name", ticker), kursserie, periode)
                         else:
                             st.info("Für diesen Titel sind gerade keine Kursdaten verfügbar.")
-                    if st.toggle("Stop, Referenzkurs und Position bearbeiten", key=f"details_{ticker}"):
+                    if st.toggle("Stop, Referenzkurs und Position bearbeiten", key=f"details_{aktiv}_{ticker}"):
                         aktiv_neu = st.checkbox("Momentum-Stop aktiv", value=position.get("stop_aktiv", False),
-                                                key=f"stop_aktiv_{ticker}")
+                                                key=f"stop_aktiv_{aktiv}_{ticker}")
                         schwelle_neu = st.slider("Stop bei … % des Referenz-RSL", 50, 100,
                                                  value=int(float(position.get("stop_schwelle", .75)) * 100),
-                                                 step=5, key=f"stop_schwelle_{ticker}")
+                                                 step=5, key=f"stop_schwelle_{aktiv}_{ticker}")
                         st.caption("Alarmgrenze: Referenz-RSL × eingestellter Prozentsatz. "
                                    "Ein Stop ist eine Warnung, kein automatischer Verkauf.")
-                        if st.button("Stop-Einstellungen speichern", key=f"save_stop_{ticker}"):
+                        if st.button("Stop-Einstellungen speichern", key=f"save_stop_{aktiv}_{ticker}"):
                             position["stop_aktiv"] = aktiv_neu
                             position["stop_schwelle"] = schwelle_neu / 100
                             if portfolio_schreiben(portfolio):
                                 st.rerun()
                         if position.get("stop_ausgeloest", False):
-                            if st.button("Stop-Alarm manuell zurücksetzen", key=f"reset_stop_{ticker}"):
+                            if st.button("Stop-Alarm manuell zurücksetzen", key=f"reset_stop_{aktiv}_{ticker}"):
                                 position["stop_ausgeloest"] = False
                                 if portfolio_schreiben(portfolio):
                                     st.rerun()
@@ -795,15 +814,15 @@ with tab_depot:
                                 preis, datum = kandidat
                                 st.caption(f"Historischer Schlusskurs vom {datum}: {k.de_zahl(preis, 2)} "
                                            "(nicht zwingend der Kurs beim Hinzufügen).")
-                                if st.button("Historischen Schlusskurs als Referenz übernehmen", key=f"hist_{ticker}"):
+                                if st.button("Historischen Schlusskurs als Referenz übernehmen", key=f"hist_{aktiv}_{ticker}"):
                                     position["aufnahme_kurs"] = preis
                                     position["aufnahme_kurs_quelle"] = f"Historischer Schlusskurs {datum}"
                                     if portfolio_schreiben(portfolio):
                                         st.rerun()
                             preis_manuell = st.number_input("Alternativ Referenzkurs eingeben", min_value=0.0,
                                                              value=0.0, step=0.01, format="%.2f",
-                                                             key=f"manuell_kurs_{ticker}")
-                            if st.button("Eigenen Referenzkurs speichern", key=f"save_kurs_{ticker}",
+                                                             key=f"manuell_kurs_{aktiv}_{ticker}")
+                            if st.button("Eigenen Referenzkurs speichern", key=f"save_kurs_{aktiv}_{ticker}",
                                          disabled=preis_manuell <= 0):
                                 position["aufnahme_kurs"] = float(preis_manuell)
                                 position["aufnahme_kurs_quelle"] = "Manuell eingetragener Kurs"
@@ -811,8 +830,8 @@ with tab_depot:
                                     st.rerun()
                         else:
                             st.caption("Kursreferenz: " + str(position.get("aufnahme_kurs_quelle", "Beim Hinzufügen gespeicherter Kurs")))
-                        if st.button("Position entfernen", key=f"entferne_depot_{ticker}"):
-                            ext.depot_entfernen(portfolio, ticker)
+                        if st.button("Position entfernen", key=f"entferne_depot_{aktiv}_{ticker}"):
+                            del depot[ticker]
                             if portfolio_schreiben(portfolio):
                                 st.rerun()
 
@@ -847,7 +866,7 @@ with tab_depot:
                     st.caption("Für die unter 'Unbekannt' gelisteten Aktien liefert Yahoo derzeit keine Sektordaten.")
 
         st.divider()
-        st.markdown("### Watchlist")
+        st.markdown("### Gemeinsame Watchlist")
         if not watchlist:
             st.info("Deine Watchlist ist noch leer.")
         else:
@@ -1104,7 +1123,7 @@ Die laufende Woche zählt mit dem aktuellsten Kurs. Kurse sind um Dividenden und
 - **Δ:** Plätze gewonnen (▲) oder verloren (▼) seit letzter Woche, »neu« = letzte Woche noch keine RSL
 - **vor 4 Wo.:** die RSL von vor vier Wochen – steigt oder sinkt die Stärke?
 - **R²:** Güte der geraden Trendlinie durch die logarithmierten Wochenschlusskurse. Ein Wert von `0,89` entspricht 89 % erklärter Streuung (keine Erfolgswahrscheinlichkeit). R² liegt zwischen 0 und 1, unabhängig von der Trendrichtung. Standardzeitraum: 26 Wochen, in den Einstellungen änderbar.
-- **Sektor:** Hinterlegte Klassifizierung für die Börsenspielliste. Weitere Sektoren lassen sich bei Yahoo portionsweise abrufen.
+- **Sektor:** Hinterlegte Sektoren werden direkt angezeigt. Fehlende Zuordnungen fragt der Scanner automatisch bei Yahoo ab.
 - **Depot:** Warnung, wenn Rang außerhalb der eingestellten grünen Zone oder RSL unter 1 liegt.
 - **⚠️ hinter dem Namen:** seit über 10 Tagen kein neuer Kurs
 - Kurs, Durchschnitt und Datum stehen in der Excel-Datei unter »Mehr zu diesem Scan«.
